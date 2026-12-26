@@ -791,7 +791,7 @@ pub fn run_mission(n_drones: usize, targets: Vec<Target>, ticks: usize) -> Optio
         n_targets,
         ticks_elapsed: coverage_per_tick.len(),
         final_covered,
-        coverage_fraction: (n_targets > 0).then(|| final_covered as f32 / n_targets as f32),
+        coverage_fraction: (n_targets > 0).then_some(final_covered as f32 / n_targets as f32),
         coverage_per_tick,
         directives,
         mean_battery: world.mean_battery(),
