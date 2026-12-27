@@ -1,16 +1,16 @@
 # drone-fleet-ternary
 
-**Autonomous drone fleet coordination using ternary neural networks, stigmergic pheromone fields, GPU warp-vote consensus, CRDT state synchronization, and conservation-law verification.** Each drone is modeled as a GPU thread running a 2-layer ternary network ({−1, 0, +1} weights), and fleet decisions use `__ballot_sync` semantics for O(1) consensus in constant time.
+**A small CPU simulation of drone fleet coordination: a ternary neural network, stigmergic pheromone fields, voting, CRDT state merging and a target-accounting check.** Each drone runs a 2-layer ternary network ({−1, 0, +1} weights). It controls no hardware, uses no GPU and is not fit to fly anything.
 
 ## Why It Matters
 
-Multi-agent drone systems face three fundamental challenges: (1) individual decision-making under sensor uncertainty, (2) decentralized task allocation without a coordinator, and (3) fleet-level safety guarantees. This crate addresses all three using a unified ternary algebra:
+Multi-agent drone systems face three fundamental challenges: (1) individual decision-making under sensor uncertainty, (2) decentralized task allocation without a coordinator, and (3) fleet-level safety guarantees. This crate is a toy model of all three:
 
-1. **Ternary neural networks** (BitNet b1.58 architecture) replace FP32 weights with {−1, 0, +1}, enabling 16× memory density reduction and integer-only inference suitable for edge GPUs.
+1. **Ternary neural networks** (inspired by BitNet b1.58) replace FP32 weights with {−1, 0, +1}, enabling 16× memory density reduction and integer-only inference (the network here is hand-wired, not trained).
 2. **Pheromone-based stigmergic coordination** (inspired by ant colony optimization) provides decentralized task allocation where drones follow gradient fields — no central scheduler needed.
-3. **GPU warp voting** (32-thread ballot) gives O(1) constant-time consensus on fleet directives, exploiting hardware-level synchronization primitives.
+3. **Voting** in groups of up to 32, modelled on the GPU warp ballot. This is a tally, not a distributed consensus protocol.
 
-The conservation verifier ensures that weight hotswaps (runtime model updates) never corrupt the task assignment invariant: Σ(coverage) + Σ(en-route) = Σ(targets).
+The conservation verifier can be run around a weight hotswap to check that no target has been lost.
 
 ## How It Works
 
@@ -18,7 +18,7 @@ The conservation verifier ensures that weight hotswaps (runtime model updates) n
 
 Each drone runs a 2-layer ternary network:
 
-```
+```text
 Input (4 sensors) → Hidden (8 units) → Output (3 actions)
 ```
 
@@ -44,19 +44,18 @@ When a drone visits a target, pheromone is dampened by factor (1 − 0.3δ), det
 
 ### Layer 3: Warp-Vote Consensus (Fleet Safety)
 
-Drones vote on directives: `ContinueMission`, `Regroup`, or `AbortReturn`. Votes are collected via GPU warp ballot (`__ballot_sync`):
+Drones vote on directives: `ContinueMission`, `Regroup`, or `AbortReturn`.
 
 - **Encoding**: Each vote maps to a Trit: `ContinueMission → +1`, `Regroup → 0`, `AbortReturn → −1`
-- **Ballot**: Two `u32` bitmasks encode 32 votes in 64 bits total
-- **Directive resolution**: Abort wins if ≥ ⅓ of drones vote abort (safety-first threshold). Otherwise, majority between Continue and Regroup.
+- **Directive resolution**: Abort wins if ≥ ⅓ of drones vote abort (safety-first threshold). Otherwise continue only if more drones say continue than regroup. An empty group gives no directive.
 
-**Complexity**: O(1) — the ballot and directive computation operate on two 32-bit masks regardless of fleet size (up to 32 drones per warp). Cycle cost: 16 GPU cycles (8 setup + 4 + 4 for two passes).
+**Complexity**: O(D) for D voters. `DroneWarp` holds at most 32; `run_mission` counts the whole fleet. No GPU is involved.
 
 ### Layer 4: CRDT World State
 
 Each drone broadcasts its state (position, battery, active target, weight version) via a Last-Writer-Wins register CRDT:
 
-$$\text{merge}(a, b) = \begin{cases} a & \text{if } ts_a \geq ts_b \\ b & \text{otherwise} \end{cases}$$
+$$\text{merge}(a, b) = \begin{cases} a & \text{if } (ts_a, a) \geq (ts_b, b) \\ b & \text{otherwise} \end{cases}$$
 
 LWW registers converge because the merge is commutative, associative, and idempotent — safe to merge in any order, any number of times.
 
@@ -64,11 +63,11 @@ LWW registers converge because the merge is commutative, associative, and idempo
 
 ### Layer 5: Conservation Verifier
 
-Before and after a weight hotswap, the verifier checks:
+Before and after a weight hotswap, you can ask the verifier to check:
 
-$$\text{Coverage} + \text{Reachable} + \text{Assigned} \geq \lceil f_{\min} \times T \rceil$$
+$$\text{Accounted} \geq f_{\min} \times T$$
 
-Where T = total targets and f_min is the minimum coverage fraction. Additionally, all drones must report the same weight version (no split-brain).
+Where T = total targets, f_min is the minimum fraction, and a target is accounted for if it is covered, assigned to a drone, or still has pheromone above 0.05. Each target counts once. All drones must also report the same weight version.
 
 ## Quick Start
 
@@ -81,10 +80,10 @@ let targets: Vec<Target> = (0..5).map(|i| Target {
 }).collect();
 
 // Run a mission: 8 drones, 5 targets, 30 ticks
-let report = run_mission(8, targets, 30);
+let report = run_mission(8, targets, 30).unwrap();
 println!("Coverage: {}/{} in {} ticks (battery: {:.0}%)",
     report.final_covered, report.n_targets,
-    report.ticks_elapsed, report.mean_battery * 100.0);
+    report.ticks_elapsed, report.mean_battery.unwrap() * 100.0);
 ```
 
 ## API
@@ -100,19 +99,13 @@ println!("Coverage: {}/{} in {} ticks (battery: {:.0}%)",
 
 ### Coordination
 - `PheromoneField` — Stigmergic task market. `tick`, `sample_gradient`, `cover`, `visit`, `covered_count`.
-- `DroneWarp` — 32-drone GPU warp ballot. `set_vote`, `execute_ballot -> FleetDirective`.
+- `DroneWarp` — Ballot of up to 32 drones. `set_vote`, `execute_ballot -> Option<FleetDirective>`.
 - `DroneWorldCRDT` — LWW-register CRDT for drone state. `upsert`, `merge`, `get`, `mean_battery`, `weight_version_consistent`.
-- `ConservationVerifier` — Pre/post hotswap safety gate. `verify -> VerificationResult`.
+- `ConservationVerifier` — Pre/post hotswap check. `verify -> VerificationResult`.
 
 ## Architecture Notes
 
-This crate implements the γ + η = C conservation link at the fleet level:
-
-- **γ** (gamma) = set of targets with active pheromone + drones assigned to them
-- **η** (eta) = set of covered targets (completed work)
-- **C** (constant) = total target set
-
-The invariant γ + η = C must hold before and after any weight hotswap. If it breaks, the `ConservationVerifier` returns `CoverageDeficit` or `VersionSplitBrain`, blocking the hotswap.
+The target-accounting check follows the γ + η = C idea: targets still being worked (γ) plus covered targets (η) should make up all of them (C). The crate does not enforce it on its own; you call `ConservationVerifier::verify`.
 
 See the full architecture: [ARCHITECTURE.md](https://github.com/SuperInstance/SuperInstance/blob/main/ARCHITECTURE.md)
 
@@ -126,4 +119,4 @@ See the full architecture: [ARCHITECTURE.md](https://github.com/SuperInstance/Su
 
 ## License
 
-Apache-2.0
+MIT

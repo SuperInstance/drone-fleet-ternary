@@ -1,6 +1,7 @@
 //! # drone-fleet-ternary
 //!
-//! Autonomous drone fleet coordination using the full oxide stack:
+//! A small CPU simulation of drone fleet coordination. It controls no
+//! hardware and uses no GPU.
 //!
 //! ```text
 //!   Sensor data (obstacle dist, target bearing, battery)
@@ -9,7 +10,7 @@
 //!   │  TernaryNav  — 2-layer ternary neural net         │
 //!   │  16 weights/u32, {-1,0,+1} → {Avoid,Hold,Advance}│
 //!   └───┬──────────────────────────────────────────────┘
-//!       │ local action (per drone, runs on edge GPU)
+//!       │ local action (per drone)
 //!   ┌───┴──────────────────────────────────────────────┐
 //!   │  PheromoneField — stigmergic task market          │
 //!   │  targets emit pheromone; drones follow gradient   │
@@ -18,7 +19,7 @@
 //!       │ task assignment (no coordinator needed)
 //!   ┌───┴──────────────────────────────────────────────┐
 //!   │  WarpVoteFleet — group safety decisions           │
-//!   │  __ballot_sync: 32 drones vote in 4 GPU cycles   │
+//!   │  up to 32 drones vote (modelled on __ballot_sync)   │
 //!   │  Regroup / AbortReturn / ContinueMission          │
 //!   └───┬──────────────────────────────────────────────┘
 //!       │ fleet directive
@@ -29,8 +30,8 @@
 //!       │
 //!   ┌───┴──────────────────────────────────────────────┐
 //!   │  ConservationVerifier — hotswap safety gate        │
-//!   │  Σ(coverage) + Σ(en-route) = Σ(targets)           │
-//!   │  Invariant must hold before/after weight swap      │
+//!   │  covered, assigned or still signalling           │
+//!   │  Check this before and after a weight swap          │
 //!   └──────────────────────────────────────────────────┘
 //! ```
 
@@ -39,21 +40,25 @@
 /// A single ternary weight: {-1, 0, +1}. Packed as 2 bits (0b00/01/10).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Trit {
-    Neg  = 0,  // 0b00  -1
-    Zero = 1,  // 0b01   0
-    Pos  = 2,  // 0b10  +1
+    Neg = 0,  // 0b00  -1
+    Zero = 1, // 0b01   0
+    Pos = 2,  // 0b10  +1
 }
 
 impl Trit {
-    pub fn to_i8(self) -> i8 { self as i8 - 1 }
-    pub fn to_bits(self) -> u8 { self as u8 }
+    pub fn to_i8(self) -> i8 {
+        self as i8 - 1
+    }
+    pub fn to_bits(self) -> u8 {
+        self as u8
+    }
 
     pub fn from_bits(b: u8) -> Option<Self> {
         match b & 0b11 {
             0 => Some(Trit::Neg),
             1 => Some(Trit::Zero),
             2 => Some(Trit::Pos),
-            _ => None,  // 0b11 unused — matches ternary-pack invariant
+            _ => None, // 0b11 unused — matches ternary-pack invariant
         }
     }
 }
@@ -69,25 +74,41 @@ pub struct WeightBank {
 
 impl WeightBank {
     pub fn pack(trits: &[Trit], version: u32) -> Self {
-        let words = (trits.len() + 15) / 16;
+        let words = trits.len().div_ceil(16);
         let mut data = vec![0u32; words];
         for (i, &t) in trits.iter().enumerate() {
             data[i / 16] |= (t.to_bits() as u32) << ((i % 16) * 2);
         }
-        Self { data, n_weights: trits.len(), version }
+        Self {
+            data,
+            n_weights: trits.len(),
+            version,
+        }
     }
 
     pub fn get(&self, idx: usize) -> Trit {
-        if idx >= self.n_weights { return Trit::Zero; }
+        if idx >= self.n_weights {
+            return Trit::Zero;
+        }
         let bits = ((self.data[idx / 16] >> ((idx % 16) * 2)) & 0b11) as u8;
         Trit::from_bits(bits).unwrap_or(Trit::Zero)
     }
 
-    pub fn len(&self) -> usize { self.n_weights }
+    pub fn len(&self) -> usize {
+        self.n_weights
+    }
 
-    pub fn bytes_used(&self) -> usize { self.data.len() * 4 }
+    pub fn is_empty(&self) -> bool {
+        self.n_weights == 0
+    }
 
-    pub fn bytes_fp32_equivalent(&self) -> usize { self.n_weights * 4 }
+    pub fn bytes_used(&self) -> usize {
+        self.data.len() * 4
+    }
+
+    pub fn bytes_fp32_equivalent(&self) -> usize {
+        self.n_weights * 4
+    }
 }
 
 // ── Ternary navigation network ───────────────────────────────────────────────
@@ -108,17 +129,17 @@ pub struct SensorReading {
 /// Output of the navigation network.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DroneAction {
-    AvoidObstacle = -1,  // hard-left or brake
-    Hold          =  0,  // maintain position / orbit
-    Advance       =  1,  // move toward target bearing
+    AvoidObstacle = -1, // hard-left or brake
+    Hold = 0,           // maintain position / orbit
+    Advance = 1,        // move toward target bearing
 }
 
 impl DroneAction {
     pub fn from_trit_sum(sum: i32) -> Self {
         match sum.signum() {
             -1 => DroneAction::AvoidObstacle,
-             1 => DroneAction::Advance,
-             _ => DroneAction::Hold,
+            1 => DroneAction::Advance,
+            _ => DroneAction::Hold,
         }
     }
 }
@@ -136,24 +157,41 @@ pub struct TernaryNavNet {
 impl TernaryNavNet {
     pub const LAYER1_WEIGHTS: usize = 32;
     pub const LAYER2_WEIGHTS: usize = 24;
-    pub const TOTAL_WEIGHTS: usize  = 56;
+    pub const TOTAL_WEIGHTS: usize = 56;
 
     /// Build from a slice of trits (must be exactly 56 trits).
     pub fn new(trits: &[Trit; 56], version: u32) -> Self {
-        Self { weights: WeightBank::pack(trits, version) }
+        Self {
+            weights: WeightBank::pack(trits, version),
+        }
     }
 
     /// Forward pass: returns {-1, 0, +1} action from sensor readings.
     ///
     /// All arithmetic is integer — this is what makes ternary nets fast
     /// on hardware without FP units (microcontrollers, edge TPUs, FPGAs).
+    ///
+    /// A reading that is not finite gives `Hold`. When avoid and advance tie
+    /// above hold, the answer is to avoid.
+    #[allow(clippy::needless_range_loop)] // indices follow the weight layout
     pub fn infer(&self, s: &SensorReading) -> DroneAction {
+        if ![
+            s.obstacle_clearance,
+            s.target_bearing,
+            s.battery_soc,
+            s.speed,
+        ]
+        .iter()
+        .all(|x| x.is_finite())
+        {
+            return DroneAction::Hold;
+        }
         // Quantize sensors to {-1, 0, +1}
         let inputs: [i8; 4] = [
-            quantize(s.obstacle_clearance - 0.3),  // positive = clear
+            quantize(s.obstacle_clearance - 0.3), // positive = clear
             quantize(s.target_bearing),
-            quantize(s.battery_soc - 0.25),        // positive = not low
-            quantize(s.speed - 0.1),               // positive = moving
+            quantize(s.battery_soc - 0.25), // positive = not low
+            quantize(s.speed - 0.1),        // positive = moving
         ];
 
         // Layer 1: 4→8, ternary dot products
@@ -176,32 +214,36 @@ impl TernaryNavNet {
             }
         }
 
-        // argmax over {avoid, hold, advance} outputs → DroneAction.
-        // Hold (index 1) is the safe tie-break: prefer it when scores are equal.
+        // Ties go to the safer action: hold, then avoid, then advance.
         let max_val = output.iter().copied().max().unwrap_or(0);
-        let best_idx = if output[1] == max_val {
-            1  // Hold wins ties — safer default than random argmax
+        if output[1] == max_val {
+            DroneAction::Hold
+        } else if output[0] == max_val {
+            DroneAction::AvoidObstacle
         } else {
-            output.iter().enumerate()
-                .max_by_key(|(_, &v)| v)
-                .map(|(i, _)| i)
-                .unwrap_or(1)
-        };
-
-        match best_idx {
-            0 => DroneAction::AvoidObstacle,
-            2 => DroneAction::Advance,
-            _ => DroneAction::Hold,
+            DroneAction::Advance
         }
     }
 }
 
 fn quantize(x: f32) -> i8 {
-    if x > 0.15 { 1 } else if x < -0.15 { -1 } else { 0 }
+    if x > 0.15 {
+        1
+    } else if x < -0.15 {
+        -1
+    } else {
+        0
+    }
 }
 
 fn quantize_i32(x: i32) -> i8 {
-    if x > 0 { 1 } else if x < 0 { -1 } else { 0 }
+    if x > 0 {
+        1
+    } else if x < 0 {
+        -1
+    } else {
+        0
+    }
 }
 
 // ── Pheromone field ──────────────────────────────────────────────────────────
@@ -212,7 +254,7 @@ pub struct Target {
     pub id: u32,
     pub x: f32,
     pub y: f32,
-    pub priority: f32,      // 0.0–1.0; scales initial pheromone
+    pub priority: f32, // 0.0–1.0; scales initial pheromone
     pub covered: bool,
 }
 
@@ -225,14 +267,29 @@ pub struct Target {
 pub struct PheromoneField {
     pub targets: Vec<Target>,
     pheromone: Vec<f32>,
-    evaporation_rate: f32,  // fraction decayed per tick
-    dampening: f32,         // reduction when a drone visits
+    evaporation_rate: f32, // fraction decayed per tick
+    dampening: f32,        // reduction when a drone visits
 }
 
 impl PheromoneField {
-    pub fn new(targets: Vec<Target>, evaporation_rate: f32) -> Self {
-        let pheromone = targets.iter().map(|t| t.priority).collect();
-        Self { targets, pheromone, evaporation_rate, dampening: 0.6 }
+    /// `None` if the rate is outside 0..=1, a priority is negative or not
+    /// finite, a position is not finite, or two targets share an id.
+    pub fn new(targets: Vec<Target>, evaporation_rate: f32) -> Option<Self> {
+        let mut ids = std::collections::HashSet::new();
+        let valid = (0.0..=1.0).contains(&evaporation_rate)
+            && targets.iter().all(|t| {
+                t.priority.is_finite()
+                    && t.priority >= 0.0
+                    && t.x.is_finite()
+                    && t.y.is_finite()
+                    && ids.insert(t.id)
+            });
+        valid.then(|| Self {
+            pheromone: targets.iter().map(|t| t.priority).collect(),
+            targets,
+            evaporation_rate,
+            dampening: 0.6,
+        })
     }
 
     /// Tick: evaporate all pheromone. Returns count of still-active targets.
@@ -241,17 +298,24 @@ impl PheromoneField {
         for p in self.pheromone.iter_mut() {
             *p = (*p * decay).max(0.0);
         }
-        self.pheromone.iter().filter(|&&p| p > 0.01).count()
+        self.targets
+            .iter()
+            .zip(&self.pheromone)
+            .filter(|(t, &p)| !t.covered && p > 0.01)
+            .count()
     }
 
     /// Drone at position (dx, dy) picks the highest-pheromone uncovered target.
     /// Returns (target_idx, bearing) where bearing ∈ [-1.0, 1.0].
     pub fn sample_gradient(&self, dx: f32, dy: f32) -> Option<(usize, f32)> {
-        let best = self.targets.iter().enumerate()
-            .filter(|(i, t)| !t.covered && self.pheromone[*i] > 0.01)
-            .max_by(|(i, _), (j, _)|
-                self.pheromone[*i].partial_cmp(&self.pheromone[*j]).unwrap()
-            );
+        let best = self
+            .targets
+            .iter()
+            .zip(&self.pheromone)
+            .enumerate()
+            .filter(|(_, (t, &p))| !t.covered && p > 0.01)
+            .max_by(|(_, (_, a)), (_, (_, b))| a.total_cmp(b))
+            .map(|(i, (t, _))| (i, t));
 
         best.map(|(idx, target)| {
             let rel_x = target.x - dx;
@@ -264,17 +328,27 @@ impl PheromoneField {
 
     /// A drone covers a target: mark done, dampen residual pheromone.
     pub fn cover(&mut self, target_idx: usize) {
-        if target_idx < self.targets.len() {
-            self.targets[target_idx].covered = true;
-            self.pheromone[target_idx] *= self.dampening;
+        if let (Some(t), Some(p)) = (
+            self.targets.get_mut(target_idx),
+            self.pheromone.get_mut(target_idx),
+        ) {
+            if !t.covered {
+                t.covered = true;
+                *p *= self.dampening;
+            }
         }
     }
 
     /// A drone visits (but does not cover) a target: reduce its pheromone
     /// to deter other drones from racing to the same spot.
     pub fn visit(&mut self, target_idx: usize) {
-        if target_idx < self.targets.len() && !self.targets[target_idx].covered {
-            self.pheromone[target_idx] *= 1.0 - self.dampening * 0.3;
+        if let (Some(t), Some(p)) = (
+            self.targets.get(target_idx),
+            self.pheromone.get_mut(target_idx),
+        ) {
+            if !t.covered {
+                *p *= 1.0 - self.dampening * 0.3;
+            }
         }
     }
 
@@ -296,17 +370,17 @@ impl PheromoneField {
 /// What each drone votes on each round.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DroneVote {
-    ContinueMission,  // Trit::Pos  → 0b10
-    Regroup,          // Trit::Zero → 0b01
-    AbortReturn,      // Trit::Neg  → 0b00
+    ContinueMission, // Trit::Pos  → 0b10
+    Regroup,         // Trit::Zero → 0b01
+    AbortReturn,     // Trit::Neg  → 0b00
 }
 
 impl DroneVote {
     pub fn to_trit(self) -> Trit {
         match self {
             DroneVote::ContinueMission => Trit::Pos,
-            DroneVote::Regroup        => Trit::Zero,
-            DroneVote::AbortReturn    => Trit::Neg,
+            DroneVote::Regroup => Trit::Zero,
+            DroneVote::AbortReturn => Trit::Neg,
         }
     }
 }
@@ -319,77 +393,66 @@ pub enum FleetDirective {
     AbortReturn,
 }
 
-/// Warp-vote result: two u32 ballot masks (faithful to __ballot_sync semantics).
-#[derive(Debug, Clone, Copy, Default)]
-struct BallotResult {
-    positive: u32,  // bit set if vote != AbortReturn
-    continue_mask: u32,  // bit set if vote == ContinueMission
-}
-
-impl BallotResult {
-    fn collect(votes: &[DroneVote]) -> Self {
-        let (mut pos, mut cont) = (0u32, 0u32);
-        for (i, &v) in votes.iter().enumerate().take(32) {
-            let bit = 1u32 << i;
-            match v {
-                DroneVote::ContinueMission => { pos |= bit; cont |= bit; }
-                DroneVote::Regroup        => { pos |= bit; }
-                DroneVote::AbortReturn    => {}
-            }
+/// Abort if at least a third of the voters say so. Otherwise continue only if
+/// more voters say continue than regroup. `None` with no voters.
+fn directive(votes: impl Iterator<Item = DroneVote>) -> Option<FleetDirective> {
+    let (mut go, mut regroup, mut abort) = (0usize, 0usize, 0usize);
+    for v in votes {
+        match v {
+            DroneVote::ContinueMission => go += 1,
+            DroneVote::Regroup => regroup += 1,
+            DroneVote::AbortReturn => abort += 1,
         }
-        Self { positive: pos, continue_mask: cont }
     }
-
-    fn directive(self) -> FleetDirective {
-        let n_continue = self.continue_mask.count_ones();
-        let n_abort    = (!self.positive).count_ones() & 0xFFFF_FFFF;
-        let n_regroup  = (self.positive & !self.continue_mask).count_ones();
-
-        // Abort wins if ≥ 1/3 of drones vote abort (safety-first threshold).
-        if n_abort * 3 >= 32 {
-            return FleetDirective::AbortReturn;
-        }
-        if n_regroup > n_continue {
-            FleetDirective::Regroup
-        } else {
-            FleetDirective::ContinueMission
-        }
+    let n = go + regroup + abort;
+    if n == 0 {
+        None
+    } else if abort >= n.div_ceil(3) {
+        Some(FleetDirective::AbortReturn)
+    } else if go > regroup {
+        Some(FleetDirective::ContinueMission)
+    } else {
+        Some(FleetDirective::Regroup)
     }
 }
 
-/// A GPU warp of 32 drones voting on a fleet directive.
+/// A group of up to 32 drones voting on a fleet directive.
 #[derive(Debug)]
 pub struct DroneWarp {
     pub warp_id: u32,
     votes: Vec<DroneVote>,
     pub last_directive: Option<FleetDirective>,
-    /// Simulated GPU cycles (4 per ballot pass × 2 passes + 8 overhead).
+    /// Illustrative cycle count, 16 per ballot. Nothing is measured.
     pub cycles: u64,
 }
 
 impl DroneWarp {
-    pub fn new(warp_id: u32, size: usize) -> Self {
-        let size = size.min(32);
-        Self {
+    /// `None` if `size` is above 32. Every drone starts with `ContinueMission`.
+    pub fn new(warp_id: u32, size: usize) -> Option<Self> {
+        (size <= 32).then(|| Self {
             warp_id,
             votes: vec![DroneVote::ContinueMission; size],
             last_directive: None,
             cycles: 0,
+        })
+    }
+
+    /// Returns false if there is no such drone.
+    pub fn set_vote(&mut self, thread: usize, vote: DroneVote) -> bool {
+        match self.votes.get_mut(thread) {
+            Some(v) => {
+                *v = vote;
+                true
+            }
+            None => false,
         }
     }
 
-    pub fn set_vote(&mut self, thread: usize, vote: DroneVote) {
-        if thread < self.votes.len() {
-            self.votes[thread] = vote;
-        }
-    }
-
-    pub fn execute_ballot(&mut self) -> FleetDirective {
-        self.cycles += 8 + 4 + 4;  // setup + ballot pass 1 + ballot pass 2
-        let result = BallotResult::collect(&self.votes);
-        let directive = result.directive();
-        self.last_directive = Some(directive);
-        directive
+    /// `None` for an empty group.
+    pub fn execute_ballot(&mut self) -> Option<FleetDirective> {
+        self.cycles = self.cycles.saturating_add(16);
+        self.last_directive = directive(self.votes.iter().copied());
+        self.last_directive
     }
 }
 
@@ -412,8 +475,9 @@ pub struct Timestamp(pub u64);
 
 /// LWW-register CRDT for drone state.
 ///
-/// Join rule: keep the entry with the higher timestamp. Commutative,
-/// associative, idempotent — safe to merge in any order.
+/// Join rule: keep the entry with the higher timestamp; at equal timestamps,
+/// the one whose fields order higher. Commutative, associative and idempotent,
+/// so replicas can merge in any order.
 #[derive(Debug, Default)]
 pub struct DroneWorldCRDT {
     entries: std::collections::HashMap<u32, (DroneState, Timestamp)>,
@@ -421,23 +485,28 @@ pub struct DroneWorldCRDT {
 
 impl DroneWorldCRDT {
     pub fn upsert(&mut self, state: DroneState, ts: Timestamp) {
-        let entry = self.entries.entry(state.drone_id).or_insert_with(|| {
-            (state.clone(), Timestamp(0))
-        });
-        if ts > entry.1 {
-            *entry = (state, ts);
+        let order = |s: &DroneState, ts: Timestamp| {
+            (
+                ts,
+                s.weight_version,
+                s.active_target,
+                s.x.to_bits(),
+                s.y.to_bits(),
+                s.battery_soc.to_bits(),
+            )
+        };
+        match self.entries.get(&state.drone_id) {
+            Some((old, old_ts)) if order(old, *old_ts) >= order(&state, ts) => {}
+            _ => {
+                self.entries.insert(state.drone_id, (state, ts));
+            }
         }
     }
 
-    /// CRDT join: merge other into self, keeping higher-timestamp entries.
+    /// CRDT join: merge other into self.
     pub fn merge(&mut self, other: &DroneWorldCRDT) {
-        for (&id, (state, ts)) in &other.entries {
-            let entry = self.entries.entry(id).or_insert_with(|| {
-                (state.clone(), Timestamp(0))
-            });
-            if *ts > entry.1 {
-                *entry = (state.clone(), *ts);
-            }
+        for (state, ts) in other.entries.values() {
+            self.upsert(state.clone(), *ts);
         }
     }
 
@@ -445,20 +514,30 @@ impl DroneWorldCRDT {
         self.entries.get(&drone_id).map(|(s, _)| s)
     }
 
-    pub fn drone_count(&self) -> usize { self.entries.len() }
-
-    /// Average battery across all tracked drones.
-    pub fn mean_battery(&self) -> f32 {
-        if self.entries.is_empty() { return 1.0; }
-        let sum: f32 = self.entries.values().map(|(s, _)| s.battery_soc).sum();
-        sum / self.entries.len() as f32
+    pub fn drone_count(&self) -> usize {
+        self.entries.len()
     }
 
-    /// True if all drones run the same weight version (no split-brain after hotswap).
+    /// Average battery across all tracked drones. `None` if there are none or
+    /// the average is not a finite number.
+    pub fn mean_battery(&self) -> Option<f32> {
+        if self.entries.is_empty() {
+            return None;
+        }
+        let sum: f64 = self
+            .entries
+            .values()
+            .map(|(s, _)| f64::from(s.battery_soc))
+            .sum();
+        let mean = (sum / self.entries.len() as f64) as f32;
+        mean.is_finite().then_some(mean)
+    }
+
+    /// True if there is at least one drone and all run the same weight version.
     pub fn weight_version_consistent(&self) -> bool {
         let mut versions = self.entries.values().map(|(s, _)| s.weight_version);
         match versions.next() {
-            None => true,
+            None => false,
             Some(first) => versions.all(|v| v == first),
         }
     }
@@ -468,9 +547,9 @@ impl DroneWorldCRDT {
 
 /// Checks the fleet conservation invariant before and after a weight hotswap.
 ///
-/// Invariant: every target must be either (a) already covered, (b) assigned
-/// to an active drone, or (c) still in the pheromone field with p > threshold.
-/// If this breaks, a hotswap corrupted the assignment state.
+/// A target is accounted for when it is covered, assigned to a drone, or still
+/// signalling (pheromone above 0.05). At least `min_coverage_fraction` of all
+/// targets must be accounted for.
 #[derive(Debug, Clone)]
 pub struct ConservationVerifier {
     pub min_coverage_fraction: f32,
@@ -479,59 +558,71 @@ pub struct ConservationVerifier {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VerificationResult {
     Ok,
-    /// Some targets fell below the coverage threshold.
-    CoverageDeficit { uncovered: usize, total: usize },
-    /// Drones claim more targets than exist.
+    /// There are no targets and no drones, so nothing was checked.
+    NothingToVerify,
+    /// Too many targets are not accounted for.
+    CoverageDeficit {
+        uncovered: usize,
+        total: usize,
+    },
+    /// A drone claims a target id that does not exist.
     AssignmentOverflow,
     /// Weight versions are inconsistent after hotswap.
-    VersionSplitBrain { versions_seen: usize },
+    VersionSplitBrain {
+        versions_seen: usize,
+    },
 }
 
 impl ConservationVerifier {
     pub fn new(min_coverage_fraction: f32) -> Self {
-        Self { min_coverage_fraction }
+        Self {
+            min_coverage_fraction,
+        }
     }
 
-    pub fn verify(
-        &self,
-        field: &PheromoneField,
-        world: &DroneWorldCRDT,
-    ) -> VerificationResult {
+    pub fn verify(&self, field: &PheromoneField, world: &DroneWorldCRDT) -> VerificationResult {
         let total = field.targets.len();
-        if total == 0 { return VerificationResult::Ok; }
+        if total == 0 && world.entries.is_empty() {
+            return VerificationResult::NothingToVerify;
+        }
 
-        // Count covered + assigned + pheromone-active
-        let covered   = field.covered_count();
-        let assigned: std::collections::HashSet<u32> = world.entries.values()
+        let assigned: std::collections::HashSet<u32> = world
+            .entries
+            .values()
             .filter_map(|(s, _)| s.active_target)
             .collect();
-
-        // Sanity: no drone can be assigned a target id that doesn't exist
-        let max_target_id = field.targets.iter().map(|t| t.id).max().unwrap_or(0);
-        if assigned.iter().any(|&id| id > max_target_id) {
+        if assigned
+            .iter()
+            .any(|id| !field.targets.iter().any(|t| t.id == *id))
+        {
             return VerificationResult::AssignmentOverflow;
         }
 
-        // Conservation: covered + reachable (pheromone) + assigned ≥ min fraction
-        let reachable = field.pheromone.iter().filter(|&&p| p > 0.05).count();
-        let accounted = covered + reachable + assigned.len();
-        let fraction  = covered as f32 / total as f32;
-
-        if fraction < self.min_coverage_fraction
-            && accounted < (total as f32 * self.min_coverage_fraction) as usize
-        {
+        let accounted = field
+            .targets
+            .iter()
+            .enumerate()
+            .filter(|(i, t)| t.covered || assigned.contains(&t.id) || field.pheromone_at(*i) > 0.05)
+            .count();
+        // A NaN threshold passes nothing.
+        let enough = accounted as f64 >= f64::from(self.min_coverage_fraction) * total as f64;
+        if !enough {
             return VerificationResult::CoverageDeficit {
-                uncovered: total - covered,
+                uncovered: total - accounted,
                 total,
             };
         }
 
         // Check weight version consistency
-        let versions: std::collections::HashSet<u32> = world.entries.values()
+        let versions: std::collections::HashSet<u32> = world
+            .entries
+            .values()
             .map(|(s, _)| s.weight_version)
             .collect();
         if versions.len() > 1 {
-            return VerificationResult::VersionSplitBrain { versions_seen: versions.len() };
+            return VerificationResult::VersionSplitBrain {
+                versions_seen: versions.len(),
+            };
         }
 
         VerificationResult::Ok
@@ -540,48 +631,54 @@ impl ConservationVerifier {
 
 // ── Full mission scenario ────────────────────────────────────────────────────
 
+/// The largest fleet `run_mission` simulates.
+pub const MAX_DRONES: usize = 10_000;
+
 /// Run a compact end-to-end mission: N drones, M targets, T ticks.
 ///
-/// Returns per-tick coverage count. Used to verify the system actually
-/// works as a whole, not just as isolated components.
-pub fn run_mission(
-    n_drones: usize,
-    targets: Vec<Target>,
-    ticks: usize,
-) -> MissionReport {
+/// Returns per-tick coverage count. `None` for more than [`MAX_DRONES`]
+/// drones or targets that [`PheromoneField::new`] rejects. It stops early when
+/// all targets are covered, the fleet aborts, or there are no drones.
+pub fn run_mission(n_drones: usize, targets: Vec<Target>, ticks: usize) -> Option<MissionReport> {
+    if n_drones > MAX_DRONES {
+        return None;
+    }
     let n_targets = targets.len();
-    let mut field = PheromoneField::new(targets, 0.05);
+    let mut field = PheromoneField::new(targets, 0.05)?;
     let mut world = DroneWorldCRDT::default();
 
     // Initialize drone positions spread across [0,1]² grid
-    let drone_states: Vec<DroneState> = (0..n_drones as u32).map(|id| DroneState {
-        drone_id: id,
-        x: (id as f32 / n_drones as f32),
-        y: 0.0,
-        battery_soc: 1.0,
-        active_target: None,
-        weight_version: 1,
-    }).collect();
+    let drone_states: Vec<DroneState> = (0..n_drones as u32)
+        .map(|id| DroneState {
+            drone_id: id,
+            x: (id as f32 / n_drones as f32),
+            y: 0.0,
+            battery_soc: 1.0,
+            active_target: None,
+            weight_version: 1,
+        })
+        .collect();
 
     for state in &drone_states {
         world.upsert(state.clone(), Timestamp(0));
     }
 
-    // Default weights: biased toward Advance.
-    // hidden 0-3: follow target bearing (input 1).
-    // hidden 4-7: react to obstacle clearance (input 0, high = clear sky = advance).
-    // Both groups connect to Advance output (output 2).
+    // Default weights: advance while the way ahead is clear.
+    // hidden 0-3 read the bearing but feed no output, so a target to the left
+    // is as good as one to the right. hidden 4-7 read obstacle clearance.
     let trits: [Trit; 56] = {
         let mut t = [Trit::Zero; 56];
-        for i in 0..4 { t[i * 4 + 1] = Trit::Pos; }   // bearing → hidden 0-3
-        for h in 4..8 { t[h * 4 + 0] = Trit::Pos; }   // clearance → hidden 4-7
-        for h in 0..8 { t[32 + 2 * 8 + h] = Trit::Pos; }  // hidden → Advance
+        for h in 0..4 {
+            t[h * 4 + 1] = Trit::Pos; // bearing → hidden 0-3
+        }
+        for h in 4..8 {
+            t[h * 4] = Trit::Pos; // clearance → hidden 4-7
+            t[32 + 2 * 8 + h] = Trit::Pos; // hidden 4-7 → Advance
+        }
         t
     };
     let nav = TernaryNavNet::new(&trits, 1);
-    let verifier = ConservationVerifier::new(0.0); // track but don't fail
-
-    let mut coverage_per_tick = Vec::with_capacity(ticks);
+    let mut coverage_per_tick = Vec::new();
     let mut directives = Vec::new();
 
     let mut drone_xs: Vec<f32> = (0..n_drones as u32)
@@ -590,7 +687,7 @@ pub fn run_mission(
     let mut drone_ys: Vec<f32> = vec![0.0; n_drones];
     let mut drone_batteries: Vec<f32> = vec![1.0; n_drones];
 
-    for tick in 0..ticks {
+    for tick in 0..if n_drones == 0 { 0 } else { ticks } {
         field.tick();
 
         // Each drone: sense → infer → act
@@ -604,7 +701,7 @@ pub fn run_mission(
             };
 
             let sensor = SensorReading {
-                obstacle_clearance: 0.8,  // clear sky
+                obstacle_clearance: 0.8, // clear sky
                 target_bearing: bearing,
                 battery_soc: drone_batteries[drone_idx],
                 speed: 0.3,
@@ -616,8 +713,15 @@ pub fn run_mission(
             let step = 0.15;
             match action {
                 DroneAction::Advance => {
-                    drone_xs[drone_idx] += bearing * step;
-                    drone_ys[drone_idx] += step * 0.5;
+                    // Head for the chosen target, without overshooting it.
+                    if let Some(tidx) = target_opt {
+                        let t = &field.targets[tidx];
+                        let (rx, ry) = (t.x - dx, t.y - dy);
+                        let dist = (rx * rx + ry * ry).sqrt();
+                        let part = if dist > step { step / dist } else { 1.0 };
+                        drone_xs[drone_idx] += rx * part;
+                        drone_ys[drone_idx] += ry * part;
+                    }
                 }
                 DroneAction::AvoidObstacle => {
                     drone_xs[drone_idx] -= bearing * step;
@@ -637,7 +741,8 @@ pub fn run_mission(
             if let Some(tidx) = target_opt {
                 let t = &field.targets[tidx];
                 let dist = ((t.x - drone_xs[drone_idx]).powi(2)
-                    + (t.y - drone_ys[drone_idx]).powi(2)).sqrt();
+                    + (t.y - drone_ys[drone_idx]).powi(2))
+                .sqrt();
                 if dist < 0.2 && !t.covered {
                     field.cover(tidx);
                 }
@@ -652,45 +757,45 @@ pub fn run_mission(
                 active_target: target_opt.map(|i| field.targets[i].id),
                 weight_version: nav.weights.version,
             };
-            world.upsert(new_state, Timestamp(tick as u64 * 1000 + drone_idx as u64));
+            world.upsert(new_state, Timestamp(tick as u64 + 1));
         }
 
-        // Warp vote: should we abort if battery low?
-        let warp_size = n_drones.min(32);
-        let mut warp = DroneWarp::new(0, warp_size);
-        for (i, &bat) in drone_batteries.iter().take(warp_size).enumerate() {
-            let vote = if bat < 0.1 {
+        // Every drone votes on its battery.
+        let votes = drone_batteries.iter().map(|&bat| {
+            if bat < 0.1 {
                 DroneVote::AbortReturn
             } else if bat < 0.3 {
                 DroneVote::Regroup
             } else {
                 DroneVote::ContinueMission
-            };
-            warp.set_vote(i, vote);
-        }
-        let directive = warp.execute_ballot();
+            }
+        });
+        let Some(directive) = directive(votes) else {
+            break;
+        };
         directives.push(directive);
 
         coverage_per_tick.push(field.covered_count());
 
-        // Conservation check (would gate a hotswap in production)
-        let _ = verifier.verify(&field, &world);
-
-        if directive == FleetDirective::AbortReturn { break; }
-        if field.covered_count() == n_targets { break; }
+        if directive == FleetDirective::AbortReturn {
+            break;
+        }
+        if field.covered_count() == n_targets {
+            break;
+        }
     }
 
     let final_covered = field.covered_count();
-    MissionReport {
+    Some(MissionReport {
         n_drones,
         n_targets,
         ticks_elapsed: coverage_per_tick.len(),
         final_covered,
-        coverage_fraction: final_covered as f32 / n_targets as f32,
+        coverage_fraction: (n_targets > 0).then_some(final_covered as f32 / n_targets as f32),
         coverage_per_tick,
         directives,
         mean_battery: world.mean_battery(),
-    }
+    })
 }
 
 #[derive(Debug)]
@@ -699,15 +804,16 @@ pub struct MissionReport {
     pub n_targets: usize,
     pub ticks_elapsed: usize,
     pub final_covered: usize,
-    pub coverage_fraction: f32,
+    pub coverage_fraction: Option<f32>,
     pub coverage_per_tick: Vec<usize>,
     pub directives: Vec<FleetDirective>,
-    pub mean_battery: f32,
+    pub mean_battery: Option<f32>,
 }
 
 // ── Tests ────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
+#[allow(clippy::identity_op, clippy::erasing_op)] // weight indices are spelled out
 mod tests {
     use super::*;
 
@@ -723,9 +829,9 @@ mod tests {
 
     #[test]
     fn trit_i8_values() {
-        assert_eq!(Trit::Neg.to_i8(),  -1);
-        assert_eq!(Trit::Zero.to_i8(),  0);
-        assert_eq!(Trit::Pos.to_i8(),   1);
+        assert_eq!(Trit::Neg.to_i8(), -1);
+        assert_eq!(Trit::Zero.to_i8(), 0);
+        assert_eq!(Trit::Pos.to_i8(), 1);
     }
 
     #[test]
@@ -742,11 +848,11 @@ mod tests {
     #[test]
     fn weight_bank_random_access() {
         let mut trits = [Trit::Zero; 56];
-        trits[0]  = Trit::Neg;
+        trits[0] = Trit::Neg;
         trits[15] = Trit::Pos;
         trits[55] = Trit::Neg;
         let bank = WeightBank::pack(&trits, 1);
-        assert_eq!(bank.get(0),  Trit::Neg);
+        assert_eq!(bank.get(0), Trit::Neg);
         assert_eq!(bank.get(15), Trit::Pos);
         assert_eq!(bank.get(55), Trit::Neg);
         assert_eq!(bank.get(10), Trit::Zero);
@@ -756,8 +862,12 @@ mod tests {
 
     fn advance_biased_net() -> TernaryNavNet {
         let mut trits = [Trit::Zero; 56];
-        for i in 0..4 { trits[i * 4 + 1] = Trit::Pos; }
-        for h in 0..8 { trits[32 + 2 * 8 + h] = Trit::Pos; }
+        for i in 0..4 {
+            trits[i * 4 + 1] = Trit::Pos;
+        }
+        for h in 0..8 {
+            trits[32 + 2 * 8 + h] = Trit::Pos;
+        }
         TernaryNavNet::new(&trits, 1)
     }
 
@@ -766,7 +876,7 @@ mod tests {
         let net = advance_biased_net();
         let sensor = SensorReading {
             obstacle_clearance: 0.9,
-            target_bearing: 0.8,  // target to the right
+            target_bearing: 0.8, // target to the right
             battery_soc: 0.8,
             speed: 0.3,
         };
@@ -778,12 +888,16 @@ mod tests {
         // Build a net biased to avoid when obstacle_clearance is low
         let mut trits = [Trit::Zero; 56];
         // Connect obstacle_clearance (input 0, inverted = danger) to hidden
-        for h in 0..4 { trits[h * 4 + 0] = Trit::Neg; }
+        for h in 0..4 {
+            trits[h * 4 + 0] = Trit::Neg;
+        }
         // Connect hidden to AvoidObstacle output (output 0)
-        for h in 0..4 { trits[32 + 0 * 8 + h] = Trit::Pos; }
+        for h in 0..4 {
+            trits[32 + 0 * 8 + h] = Trit::Pos;
+        }
         let net = TernaryNavNet::new(&trits, 2);
         let sensor = SensorReading {
-            obstacle_clearance: 0.0,  // obstacle right in front
+            obstacle_clearance: 0.0, // obstacle right in front
             target_bearing: 0.0,
             battery_soc: 0.8,
             speed: 0.3,
@@ -809,8 +923,12 @@ mod tests {
     fn weight_hotswap_changes_behavior() {
         let advance_net = advance_biased_net();
         let mut avoid_trits = [Trit::Zero; 56];
-        for h in 0..4 { avoid_trits[h * 4 + 0] = Trit::Neg; }
-        for h in 0..4 { avoid_trits[32 + h] = Trit::Pos; }
+        for h in 0..4 {
+            avoid_trits[h * 4 + 0] = Trit::Neg;
+        }
+        for h in 0..4 {
+            avoid_trits[32 + h] = Trit::Pos;
+        }
         let avoid_net = TernaryNavNet::new(&avoid_trits, 2);
 
         let sensor = SensorReading {
@@ -821,27 +939,31 @@ mod tests {
         };
         // Before swap: Advance. After swap: AvoidObstacle.
         let before = advance_net.infer(&sensor);
-        let after  = avoid_net.infer(&sensor);
-        assert_ne!(before, after,
-            "hotswap should change behavior on identical sensor input");
+        let after = avoid_net.infer(&sensor);
+        assert_ne!(
+            before, after,
+            "hotswap should change behavior on identical sensor input"
+        );
         assert_eq!(avoid_net.weights.version, 2);
     }
 
     // ── Pheromone field ──────────────────────────────────────────────────────
 
     fn make_targets(n: usize) -> Vec<Target> {
-        (0..n as u32).map(|i| Target {
-            id: i,
-            x: i as f32 / n as f32,
-            y: 0.5,
-            priority: 1.0,
-            covered: false,
-        }).collect()
+        (0..n as u32)
+            .map(|i| Target {
+                id: i,
+                x: i as f32 / n as f32,
+                y: 0.5,
+                priority: 1.0,
+                covered: false,
+            })
+            .collect()
     }
 
     #[test]
     fn pheromone_evaporates_over_ticks() {
-        let mut field = PheromoneField::new(make_targets(4), 0.1);
+        let mut field = PheromoneField::new(make_targets(4), 0.1).unwrap();
         let initial: f32 = field.total_pheromone();
         field.tick();
         assert!(field.total_pheromone() < initial);
@@ -849,7 +971,7 @@ mod tests {
 
     #[test]
     fn pheromone_dampens_on_cover() {
-        let mut field = PheromoneField::new(make_targets(4), 0.05);
+        let mut field = PheromoneField::new(make_targets(4), 0.05).unwrap();
         let before = field.pheromone_at(0);
         field.cover(0);
         assert!(field.pheromone_at(0) < before);
@@ -859,17 +981,29 @@ mod tests {
     #[test]
     fn pheromone_gradient_points_to_strongest() {
         let targets = vec![
-            Target { id: 0, x: 0.1, y: 0.5, priority: 0.1, covered: false },
-            Target { id: 1, x: 0.9, y: 0.5, priority: 0.9, covered: false },
+            Target {
+                id: 0,
+                x: 0.1,
+                y: 0.5,
+                priority: 0.1,
+                covered: false,
+            },
+            Target {
+                id: 1,
+                x: 0.9,
+                y: 0.5,
+                priority: 0.9,
+                covered: false,
+            },
         ];
-        let field = PheromoneField::new(targets, 0.05);
+        let field = PheromoneField::new(targets, 0.05).unwrap();
         let (idx, _bearing) = field.sample_gradient(0.5, 0.5).unwrap();
         assert_eq!(idx, 1, "gradient should point to higher-pheromone target");
     }
 
     #[test]
     fn covered_targets_excluded_from_gradient() {
-        let mut field = PheromoneField::new(make_targets(3), 0.05);
+        let mut field = PheromoneField::new(make_targets(3), 0.05).unwrap();
         field.cover(0);
         field.cover(1);
         // Only target 2 remains
@@ -881,33 +1015,46 @@ mod tests {
 
     #[test]
     fn full_battery_fleet_continues() {
-        let mut warp = DroneWarp::new(0, 32);
-        for i in 0..32 { warp.set_vote(i, DroneVote::ContinueMission); }
-        assert_eq!(warp.execute_ballot(), FleetDirective::ContinueMission);
+        let mut warp = DroneWarp::new(0, 32).unwrap();
+        for i in 0..32 {
+            warp.set_vote(i, DroneVote::ContinueMission);
+        }
+        assert_eq!(
+            warp.execute_ballot().unwrap(),
+            FleetDirective::ContinueMission
+        );
     }
 
     #[test]
     fn low_battery_triggers_abort() {
-        let mut warp = DroneWarp::new(0, 32);
+        let mut warp = DroneWarp::new(0, 32).unwrap();
         // 12/32 ≈ 37.5% → ≥ 1/3 → AbortReturn wins
-        for i in 0..12 { warp.set_vote(i, DroneVote::AbortReturn); }
-        for i in 12..32 { warp.set_vote(i, DroneVote::ContinueMission); }
-        assert_eq!(warp.execute_ballot(), FleetDirective::AbortReturn);
+        for i in 0..12 {
+            warp.set_vote(i, DroneVote::AbortReturn);
+        }
+        for i in 12..32 {
+            warp.set_vote(i, DroneVote::ContinueMission);
+        }
+        assert_eq!(warp.execute_ballot().unwrap(), FleetDirective::AbortReturn);
     }
 
     #[test]
     fn majority_regroup_beats_continue() {
-        let mut warp = DroneWarp::new(0, 32);
+        let mut warp = DroneWarp::new(0, 32).unwrap();
         // 18 regroup, 14 continue, 0 abort → Regroup
-        for i in 0..18 { warp.set_vote(i, DroneVote::Regroup); }
-        for i in 18..32 { warp.set_vote(i, DroneVote::ContinueMission); }
-        assert_eq!(warp.execute_ballot(), FleetDirective::Regroup);
+        for i in 0..18 {
+            warp.set_vote(i, DroneVote::Regroup);
+        }
+        for i in 18..32 {
+            warp.set_vote(i, DroneVote::ContinueMission);
+        }
+        assert_eq!(warp.execute_ballot().unwrap(), FleetDirective::Regroup);
     }
 
     #[test]
     fn ballot_cycle_cost_is_constant() {
-        let mut warp = DroneWarp::new(0, 32);
-        warp.execute_ballot();
+        let mut warp = DroneWarp::new(0, 32).unwrap();
+        warp.execute_ballot().unwrap();
         // 8 setup + 4 + 4 = 16 cycles, independent of vote distribution
         assert_eq!(warp.cycles, 16);
     }
@@ -917,10 +1064,22 @@ mod tests {
     #[test]
     fn crdt_lww_keeps_later_timestamp() {
         let mut world = DroneWorldCRDT::default();
-        let state_v1 = DroneState { drone_id: 0, x: 0.1, y: 0.2,
-            battery_soc: 0.9, active_target: None, weight_version: 1 };
-        let state_v2 = DroneState { drone_id: 0, x: 0.5, y: 0.5,
-            battery_soc: 0.7, active_target: Some(3), weight_version: 1 };
+        let state_v1 = DroneState {
+            drone_id: 0,
+            x: 0.1,
+            y: 0.2,
+            battery_soc: 0.9,
+            active_target: None,
+            weight_version: 1,
+        };
+        let state_v2 = DroneState {
+            drone_id: 0,
+            x: 0.5,
+            y: 0.5,
+            battery_soc: 0.7,
+            active_target: Some(3),
+            weight_version: 1,
+        };
 
         world.upsert(state_v1, Timestamp(100));
         world.upsert(state_v2, Timestamp(200));
@@ -933,16 +1092,28 @@ mod tests {
     #[test]
     fn crdt_older_update_does_not_overwrite() {
         let mut world = DroneWorldCRDT::default();
-        let new_state = DroneState { drone_id: 1, x: 0.8, y: 0.8,
-            battery_soc: 0.5, active_target: Some(7), weight_version: 2 };
-        let old_state = DroneState { drone_id: 1, x: 0.1, y: 0.1,
-            battery_soc: 0.9, active_target: None, weight_version: 1 };
+        let new_state = DroneState {
+            drone_id: 1,
+            x: 0.8,
+            y: 0.8,
+            battery_soc: 0.5,
+            active_target: Some(7),
+            weight_version: 2,
+        };
+        let old_state = DroneState {
+            drone_id: 1,
+            x: 0.1,
+            y: 0.1,
+            battery_soc: 0.9,
+            active_target: None,
+            weight_version: 1,
+        };
 
         world.upsert(new_state, Timestamp(500));
-        world.upsert(old_state, Timestamp(100));  // old, should not win
+        world.upsert(old_state, Timestamp(100)); // old, should not win
 
         let s = world.get(1).unwrap();
-        assert_eq!(s.x, 0.8);  // new state preserved
+        assert_eq!(s.x, 0.8); // new state preserved
     }
 
     #[test]
@@ -950,10 +1121,22 @@ mod tests {
         let mut world_a = DroneWorldCRDT::default();
         let mut world_b = DroneWorldCRDT::default();
 
-        let s1 = DroneState { drone_id: 0, x: 0.1, y: 0.1,
-            battery_soc: 1.0, active_target: None, weight_version: 1 };
-        let s2 = DroneState { drone_id: 1, x: 0.9, y: 0.9,
-            battery_soc: 0.8, active_target: Some(2), weight_version: 1 };
+        let s1 = DroneState {
+            drone_id: 0,
+            x: 0.1,
+            y: 0.1,
+            battery_soc: 1.0,
+            active_target: None,
+            weight_version: 1,
+        };
+        let s2 = DroneState {
+            drone_id: 1,
+            x: 0.9,
+            y: 0.9,
+            battery_soc: 0.8,
+            active_target: Some(2),
+            weight_version: 1,
+        };
 
         world_a.upsert(s1, Timestamp(100));
         world_b.upsert(s2, Timestamp(200));
@@ -970,8 +1153,10 @@ mod tests {
     #[test]
     fn conservation_ok_with_full_coverage() {
         let targets = make_targets(4);
-        let mut field = PheromoneField::new(targets, 0.05);
-        for i in 0..4 { field.cover(i); }
+        let mut field = PheromoneField::new(targets, 0.05).unwrap();
+        for i in 0..4 {
+            field.cover(i);
+        }
         let world = DroneWorldCRDT::default();
         let v = ConservationVerifier::new(0.5);
         assert_eq!(v.verify(&field, &world), VerificationResult::Ok);
@@ -981,8 +1166,10 @@ mod tests {
     fn conservation_detects_coverage_deficit() {
         // All pheromone evaporated, nothing covered, no drones assigned
         let targets = make_targets(10);
-        let mut field = PheromoneField::new(targets, 1.0);
-        for _ in 0..50 { field.tick(); }  // fully evaporate
+        let mut field = PheromoneField::new(targets, 1.0).unwrap();
+        for _ in 0..50 {
+            field.tick();
+        } // fully evaporate
         let world = DroneWorldCRDT::default();
         let v = ConservationVerifier::new(0.8);
         let result = v.verify(&field, &world);
@@ -991,13 +1178,25 @@ mod tests {
 
     #[test]
     fn conservation_detects_version_split_brain() {
-        let field = PheromoneField::new(make_targets(2), 0.05);
+        let field = PheromoneField::new(make_targets(2), 0.05).unwrap();
         let mut world = DroneWorldCRDT::default();
         // Two drones with different weight versions after a partial hotswap
-        let s1 = DroneState { drone_id: 0, x: 0.0, y: 0.0,
-            battery_soc: 1.0, active_target: None, weight_version: 1 };
-        let s2 = DroneState { drone_id: 1, x: 1.0, y: 1.0,
-            battery_soc: 1.0, active_target: None, weight_version: 2 };
+        let s1 = DroneState {
+            drone_id: 0,
+            x: 0.0,
+            y: 0.0,
+            battery_soc: 1.0,
+            active_target: None,
+            weight_version: 1,
+        };
+        let s2 = DroneState {
+            drone_id: 1,
+            x: 1.0,
+            y: 1.0,
+            battery_soc: 1.0,
+            active_target: None,
+            weight_version: 2,
+        };
         world.upsert(s1, Timestamp(100));
         world.upsert(s2, Timestamp(100));
         let v = ConservationVerifier::new(0.0);
@@ -1011,31 +1210,52 @@ mod tests {
 
     #[test]
     fn mission_makes_progress() {
-        let targets: Vec<Target> = (0..5u32).map(|i| Target {
-            id: i, x: i as f32 * 0.2, y: 0.5, priority: 1.0, covered: false,
-        }).collect();
-        let report = run_mission(8, targets, 30);
+        let targets: Vec<Target> = (0..5u32)
+            .map(|i| Target {
+                id: i,
+                x: i as f32 * 0.2,
+                y: 0.5,
+                priority: 1.0,
+                covered: false,
+            })
+            .collect();
+        let report = run_mission(8, targets, 30).unwrap();
         // Fleet of 8 drones should cover at least 1 target in 30 ticks
-        assert!(report.final_covered >= 1,
-            "expected ≥1 covered, got {}", report.final_covered);
+        assert!(
+            report.final_covered >= 1,
+            "expected ≥1 covered, got {}",
+            report.final_covered
+        );
         assert!(report.coverage_per_tick.len() <= 30);
         println!(
             "\nMission — {}/{} covered in {} ticks, battery: {:.0}%",
-            report.final_covered, report.n_targets,
-            report.ticks_elapsed, report.mean_battery * 100.0
+            report.final_covered,
+            report.n_targets,
+            report.ticks_elapsed,
+            report.mean_battery.unwrap() * 100.0
         );
     }
 
     #[test]
     fn mission_coverage_is_monotonically_nondecreasing() {
-        let targets: Vec<Target> = (0..4u32).map(|i| Target {
-            id: i, x: i as f32 * 0.25, y: 0.5, priority: 1.0, covered: false,
-        }).collect();
-        let report = run_mission(4, targets, 20);
+        let targets: Vec<Target> = (0..4u32)
+            .map(|i| Target {
+                id: i,
+                x: i as f32 * 0.25,
+                y: 0.5,
+                priority: 1.0,
+                covered: false,
+            })
+            .collect();
+        let report = run_mission(4, targets, 20).unwrap();
         // Coverage must never go down (targets stay covered once covered)
         for window in report.coverage_per_tick.windows(2) {
-            assert!(window[1] >= window[0],
-                "coverage decreased: {} → {}", window[0], window[1]);
+            assert!(
+                window[1] >= window[0],
+                "coverage decreased: {} → {}",
+                window[0],
+                window[1]
+            );
         }
     }
 }
