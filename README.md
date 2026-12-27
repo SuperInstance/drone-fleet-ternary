@@ -117,6 +117,22 @@ See the full architecture: [ARCHITECTURE.md](https://github.com/SuperInstance/Su
 4. Shapiro, M., et al. (2011). "A Comprehensive Study of Convergent and Commutative Replicated Data Types." *INRIA RR-7506.* — LWW-register CRDT formal definition.
 5. Bonabeau, E., Dorigo, M., & Theraulaz, G. (1999). *Swarm Intelligence: From Natural to Artificial Systems.* Oxford University Press.
 
+## Installation
+
+```toml
+[dependencies]
+drone-fleet-ternary = "0.2"
+```
+
+## Limitations
+
+This is a 0.x research-grade crate: the API may change between minor versions, and it has not been independently audited. Where results are numerical, they are computed in floating point with tolerances, so validate against your own references before relying on them in production.
+
+## Links
+
+- API docs: https://docs.rs/drone-fleet-ternary
+- crates.io: https://crates.io/crates/drone-fleet-ternary
+
 ## License
 
 MIT

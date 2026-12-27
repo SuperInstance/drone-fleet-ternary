@@ -1,6 +1,6 @@
 [package]
 name = "drone-fleet-ternary"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2021"
 description = "Small CPU simulation of drone fleet coordination: a tiny ternary network, pheromone task choice, voting and last-writer-wins state. Controls no hardware; no GPU"
 license = "MIT"
